@@ -1,0 +1,77 @@
+services:
+  # 1. API Gateway Service (The Ingestion Layer)
+  api_gateway:
+    build: .
+    container_name: api_gateway
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./event_captures:/app/event_captures
+    environment:
+      REDIS_HOST: redis
+      UPLOAD_DIR: event_captures
+    depends_on:
+      - db
+      - redis
+    command: uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
+    networks:
+      - dca_network
+
+  # 2. DCA Engine Service (The Worker)
+  dca_engine:
+    build: .
+    container_name: dca_engine
+    volumes:
+      - ./event_captures:/app/event_captures
+      # Volume for the persistent local SQLite Outbox database
+      - ./db_data:/app/db_data
+    # 💥 FIX: RUNS CONTAINER AS HOST USER (devon/1000) 
+    # This resolves the "unable to open database file" error.
+    user: "1000:1000"
+    environment:
+      # Primary DB: PostgreSQL connection string
+      PRIMARY_DB_URL: postgresql+psycopg://dca_user:devonsecurepass@db:5432/dca_db
+      # Outbox DB: Local SQLite path
+      OUTBOX_DB_URL: sqlite:////app/db_data/outbox.db
+      REDIS_HOST: redis
+    depends_on:
+      - db
+      - redis
+    command: python worker.py
+    networks:
+      - dca_network
+    restart: always
+
+  # 3. PostgreSQL Database Service
+  db:
+    image: postgres:15-alpine
+    container_name: dca_db_server
+    environment:
+      POSTGRES_DB: dca_db
+      POSTGRES_USER: dca_user
+      POSTGRES_PASSWORD: devonsecurepass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    ports:
+      - "5432:5432"
+    restart: always
+    networks:
+      - dca_network
+
+  # 4. Redis Message Queue Service
+  redis:
+    image: redis:6-alpine
+    container_name: dca_redis
+    volumes:
+      - redis_data:/data
+    restart: always
+    networks:
+      - dca_network
+
+networks:
+  dca_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:

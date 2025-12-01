@@ -1,0 +1,57 @@
+services:
+  # --- 1. DCA Engine Service (Modified for File Monitoring) ---
+  dca_engine:
+    build: .
+    container_name: dca_engine
+    # CRITICAL: We remove device mappings and privileges as it no longer accesses the camera.
+    
+    depends_on:
+      - db
+      
+    environment:
+      - DB_HOST=db
+      - DB_NAME=dca_db
+      - DB_USER=dca_user
+      - DB_PASSWORD=devonsecurepass
+      
+    volumes:
+      # This volume is crucial for sharing images between API and Engine
+      - .:/app 
+      
+    restart: always 
+
+  # --- 2. PostgreSQL Database Service (Unchanged) ---
+  db:
+    image: postgres:15-alpine
+    container_name: dca_db_server
+    environment:
+      - POSTGRES_DB=dca_db
+      - POSTGRES_USER=dca_user
+      - POSTGRES_PASSWORD=devonsecurepass 
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    restart: always
+
+  # --- 3. API Gateway Service (New) ---
+  api_gateway:
+    build: . # Reuses the existing Dockerfile with the new requirements
+    container_name: api_gateway
+    
+    ports:
+      - "8000:8000" # Expose the API port to your local network for the Pi Zero
+      
+    volumes:
+      - .:/app # Needs access to the shared folder to save images
+      
+    # Command to start the FastAPI server
+    command: uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
+    
+    depends_on:
+      - db
+      
+    restart: always
+
+volumes:
+  postgres_data:
