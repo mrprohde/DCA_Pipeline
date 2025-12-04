@@ -1,77 +1,81 @@
+version: '3.9'
 services:
-  # 1. API Gateway Service (The Ingestion Layer)
-  api_gateway:
-    build: .
-    container_name: api_gateway
-    ports:
-      - "8000:8000"
-    volumes:
-      - ./event_captures:/app/event_captures
-    environment:
-      REDIS_HOST: redis
-      UPLOAD_DIR: event_captures
-    depends_on:
-      - db
-      - redis
-    command: uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
-    networks:
-      - dca_network
 
-  # 2. DCA Engine Service (The Worker)
-  dca_engine:
-    build: .
-    container_name: dca_engine
-    volumes:
-      - ./event_captures:/app/event_captures
-      # Volume for the persistent local SQLite Outbox database
-      - ./db_data:/app/db_data
-    # 💥 FIX: RUNS CONTAINER AS HOST USER (devon/1000) 
-    # This resolves the "unable to open database file" error.
-    user: "1000:1000"
-    environment:
-      # Primary DB: PostgreSQL connection string
-      PRIMARY_DB_URL: postgresql+psycopg://dca_user:devonsecurepass@db:5432/dca_db
-      # Outbox DB: Local SQLite path
-      OUTBOX_DB_URL: sqlite:////app/db_data/outbox.db
-      REDIS_HOST: redis
-    depends_on:
-      - db
-      - redis
-    command: python worker.py
-    networks:
-      - dca_network
-    restart: always
-
-  # 3. PostgreSQL Database Service
-  db:
+  # --- 1. Database Service (dca_db_server) ---
+  dca_db_server:
     image: postgres:15-alpine
     container_name: dca_db_server
+    restart: always
     environment:
-      POSTGRES_DB: dca_db
       POSTGRES_USER: dca_user
-      POSTGRES_PASSWORD: devonsecurepass
-    volumes:
-      - postgres_data:/var/lib/postgresql/data/
+      POSTGRES_PASSWORD: dca_password
+      POSTGRES_DB: dca_db
     ports:
       - "5432:5432"
-    restart: always
-    networks:
-      - dca_network
+    volumes:
+      - ./postgres_data:/var/lib/postgresql/data
+      
+    # 🟢 NEW: Healthcheck to ensure the DB is ready for connections
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dca_user -d dca_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    # ------------------------------------------------------------------
 
-  # 4. Redis Message Queue Service
+  # --- 2. Redis Service (redis) ---
   redis:
     image: redis:6-alpine
     container_name: dca_redis
-    volumes:
-      - redis_data:/data
     restart: always
-    networks:
-      - dca_network
 
-networks:
-  dca_network:
-    driver: bridge
+  # --- 3. API Gateway Service (api_gateway) ---
+  api_gateway:
+    build: .
+    container_name: api_gateway
+    command: python -m uvicorn api:app --host 0.0.0.0 --port 8000
+    restart: always
+    ports:
+      - "8000:8000"
+    environment:
+      # Pass DB and Redis connection strings to the API gateway
+      PRIMARY_DB_URL: postgresql://dca_user:dca_password@dca_db_server/dca_db
+      REDIS_HOST: dca_redis
+    
+    # ✅ FIX: ADDED BIND MOUNT (was missing, causing files to be isolated)
+    volumes:
+      - ./event_captures:/app/event_captures # <--- ADDED THIS LINE
+      
+    # Ensure API only starts after the DB is ready
+    depends_on:
+      dca_db_server:
+        condition: service_healthy
 
-volumes:
-  postgres_data:
-  redis_data:
+  # --- 4. DCA Engine Service (dca_engine - Worker) ---
+  dca_engine:
+    build: 
+      context: .
+      # ✅ PILLOW/NUMPY FIX: Use a different Dockerfile if necessary, 
+      # but for standard build context, ensure Pillow and numpy are in requirements.txt
+    container_name: dca_engine
+    command: python worker.py
+    restart: always
+    volumes:
+      - ./event_captures:/app/event_captures
+      - ./models:/app/models # Mount models for YOLO
+      - ./worker.py:/app/worker.py # Ensure latest worker is used
+      # NOTE: Your existing volumes here are correct for binding.
+      
+    environment:
+      # Pass DB and Redis connection strings to the Worker
+      PRIMARY_DB_URL: postgresql://dca_user:dca_password@dca_db_server/dca_db
+      OUTBOX_DB_URL: sqlite:///./outbox.db # Worker uses local sqlite for outbox
+      REDIS_HOST: dca_redis
+      
+    # 🟢 MODIFIED: Wait for the DB to be healthy before starting the worker
+    depends_on:
+      dca_db_server:
+        condition: service_healthy 
+      redis:
+        condition: service_started

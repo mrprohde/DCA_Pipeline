@@ -1,0 +1,11 @@
+# /home/devon/smart-camera-dca/.dockerignore
+
+# Exclude the directory containing the PostgreSQL data volume.
+# This prevents permission errors during build and keeps the image small.
+postgres_data/
+
+# Exclude other common files not needed in the API container:
+venv/
+__pycache__/
+*.pyc
+*.log

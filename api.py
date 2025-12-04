@@ -1,126 +1,187 @@
 # /home/devon/smart-camera-dca/api.py
-#
-# DCA Hub API Gateway Service (dca_hub_api)
-# Responsibility: Receive data from client cameras, save the file to the shared volume,
-# and push the file path onto the Redis queue for the DCA Engine to process.
-# This keeps the API endpoint fast and non-blocking (resilient).
 
 import os
 import time
+import json
+from datetime import datetime
+import uuid
+import shutil
+
+# ADD: SQL Alchemy and Session components
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, Session
+
+# ADD: Import the new models from the file we are creating
+from dca_models import EventLog, ActionRule, EventLogSchema, ActionRuleSchema
+
+# Correct imports: JSONResponse is part of fastapi.responses (no need for a trailing X)
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends
+from fastapi.responses import JSONResponse 
+ 
+# Pydantic is no longer needed at the top level since we are using Form()
+# No need for pydantic.dataclasses or BaseModel when using the explicit Form approach
+
+# Redis import
 import redis
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from starlette.responses import JSONResponse
-from pathlib import Path
-from typing import Dict, Any
+from redis.exceptions import ConnectionError as RedisConnectionError
 
-# --- 1. Configuration (Read from Environment Variables) ---
-# The path where files are saved. This MUST match the volume mount
-# (e.g., /app/event_captures) and be shared with the dca_engine container.
-UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "event_captures")
+# --- 1. Configuration (Environment Variables) ---
 
-# Redis Configuration (Used for asynchronous queuing)
-REDIS_HOST = os.environ.get("REDIS_HOST", "redis")  # 'redis' is the service name in docker-compose
-REDIS_PORT = int(os.environ.get("REDIS_PORT", 6379))
-REDIS_QUEUE_NAME = "dca_process_queue"  # The list name the Engine worker monitors
+REDIS_HOST = os.environ.get("REDIS_HOST")
+REDIS_QUEUE_NAME = os.environ.get("REDIS_QUEUE_NAME", "dca_process_queue")
+# Local path where uploaded files are stored temporarily
+UPLOAD_DIR = "/app/event_captures" 
+# Ensure the upload directory exists
+os.makedirs(UPLOAD_DIR, exist_ok=True) 
 
-# --- 2. Initialization ---
+# --- 2. Global State ---
+
+# Redis connection instance
+r = None
+
+# --- NEW: DB Connection Setup and Session Dependency ---
+
+# CRITICAL: This MUST match the env variable you set in docker-compose.yml
+PRIMARY_DB_URL = os.environ.get("PRIMARY_DB_URL", "postgresql://dcauser:dcapass@dca_db_server/dca_db")
+# Note: The fallback URL above must match your docker-compose.yml if you're not setting the env var.
+
+# SQLAlchemy Engine and Session Local
+PrimaryEngine = create_engine(PRIMARY_DB_URL, pool_pre_ping=True)  
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=PrimaryEngine)
+
+# Dependency function to get a DB session
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# FastAPI app instance
 app = FastAPI()
 
-# Global Redis Connection
-r: redis.Redis = None 
+# --- 3. Standardized Ingestion Protocol (NOTE: No Pydantic model needed here now) ---
+# We define the protocol fields directly in the ingestion endpoint using Form(...)
 
-# Attempt to connect to Redis on startup
-@app.on_event("startup")
-async def startup_event():
-    """Initializes the Redis connection when the API server starts."""
+
+# --- 4. Dependencies (Redis Connection Checker) ---
+
+def get_redis_connection():
+    """Initializes and returns the Redis connection, checking for availability."""
     global r
-    try:
-        r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
-        r.ping()
-        print(f"[{time.strftime('%H:%M:%S')}] ✅ Redis connection successful at {REDIS_HOST}:{REDIS_PORT}")
-    except Exception as e:
-        # Note: We do not crash the server here, but mark the failure. 
-        # Uploads will be rejected until Redis is available (handled in the POST endpoint).
-        print(f"[{time.strftime('%H:%M:%S')}] ❌ ERROR: Failed to connect to Redis. Queueing is disabled. {e}")
-
-
-# --- 3. Endpoints ---
-
-@app.get("/")
-def read_root() -> Dict[str, str]:
-    """Simple health check endpoint for the API Gateway."""
-    redis_status = "down"
-    try:
-        if r and r.ping():
-            redis_status = "ok"
-    except Exception:
-        pass # Redis failed to respond
-
-    return {
-        "status": "ok",
-        "service": "DCA API Gateway",
-        "redis_status": redis_status # Critical: Shows health of the message queue
-    }
-
-@app.post("/upload/frame/{camera_id}")
-async def upload_frame(camera_id: str, file: UploadFile = File(...)) -> JSONResponse:
-    """
-    Receives an image from a remote camera, saves it to the shared volume, 
-    and queues the path for the DCA Engine. This is the main ingestion endpoint.
-    """
-    
-    # Input Validation
-    if not file.content_type.startswith('image/'):
-        raise HTTPException(status_code=400, detail="File must be an image.")
-
-    # 1. Prepare File Path
-    # Create dated subdirectory for clean file management
-    date_path = Path(UPLOAD_DIR) / camera_id / time.strftime("%Y-%m-%d")
-    date_path.mkdir(parents=True, exist_ok=True) 
-    
-    # Create unique filename: CameraID_EpochTime_OriginalName
-    timestamp = int(time.time())
-    file_extension = Path(file.filename).suffix if file.filename else '.jpg'
-    final_file_name = f"{camera_id}_{timestamp}_{Path(file.filename).stem}{file_extension}"
-    file_path = date_path / final_file_name
-    
-    # CRITICAL: Path used by the Engine container (must be relative to /app)
-    container_file_path = f"/app/{file_path}"
-    
-    # 2. Save the Image to the shared volume
-    try:
-        # Use FastAPI's recommended chunked reading/writing for robustness
-        with open(file_path, "wb") as f:
-            while chunk := await file.read(8192): # Read in 8KB chunks
-                f.write(chunk)
-            
-    except Exception as e:
-        print(f"[{time.strftime('%H:%M:%S')}] ❌ File save error for {camera_id}: {e}")
-        raise HTTPException(status_code=500, detail="Could not save file to shared volume.")
-    
-    # 3. Push the file path to Redis Queue
     if r is None:
-        raise HTTPException(status_code=503, detail="Queue unavailable (Redis not connected).")
-        
-    try:
-        # lpush adds the item to the left (head) of the queue.
-        r.lpush(REDIS_QUEUE_NAME, container_file_path) 
-        print(f"[{time.strftime('%H:%M:%S')}] ✅ Frame queued from {camera_id}. Path: {container_file_path}")
-        
-        return JSONResponse(content={
-            "message": "Image received, saved, and queued for processing.",
-            "camera_id": camera_id,
-            "queue_name": REDIS_QUEUE_NAME,
-            "file_path": container_file_path
-        })
-        
-    except Exception as e:
-        # CRITICAL Resilience Step: If queueing fails, delete the saved file to prevent orphans
         try:
-            os.remove(file_path)
-            print(f"[{time.strftime('%H:%M:%S')}] ❌ Redis push failed: {e}. Deleted orphan file: {file_path}")
-        except Exception:
-            # If deletion also fails, at least we know the main error.
-            pass
+            r = redis.Redis(host=REDIS_HOST, port=6379, db=0, decode_responses=True)
+            r.ping()
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] 🔗 Connected to Redis.")
+        except RedisConnectionError as e:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] ❌ ERROR: Could not connect to Redis: {e}")
+            raise HTTPException(status_code=503, detail="Service Unavailable: Redis queue connection failed.")
+    return r
+
+# --- 5. Health Check Endpoint ---
+
+@app.get("/health")
+def health_check(r: redis.Redis = Depends(get_redis_connection)):
+    """Simple health check for the API and Redis connection."""
+    try:
+        if r.ping():
+            return {"status": "ok", "redis_status": "connected", "queue": REDIS_QUEUE_NAME}
+    except Exception:
+        raise HTTPException(status_code=503, detail="Redis connection failed.")
+
+
+# --- 6. Core Ingestion Endpoint (FINAL MODIFICATION) ---
+
+@app.post("/ingest")
+async def upload_file(
+    # 📝 1. File Upload (Image/Video)
+    file: UploadFile = File(...), 
+    
+    # 📝 2. Metadata (Explicitly mapped from Form Data)
+    # Required Fields
+    camera_id: str = Form(...),
+    timestamp: float = Form(...),
+    
+    # Optional Metadata Fields (with defaults)
+    device_type: str = Form("PiZero2W"),
+    location: str = Form("unknown"),
+    capabilities: str = Form("PiCamera-3"),
+    trigger_method: str = Form("motion"),
+    
+    # 📝 3. Dependency injection to check Redis connection
+    r: redis.Redis = Depends(get_redis_connection)
+):
+    """
+    Receives a detection event (file + metadata) and places it on the Redis queue for processing.
+    """
+    client_id = camera_id # Use the directly available variable
+    
+    # 1. Save the Incoming File Locally
+    # Generate a unique filename using CameraID and a UUID
+    file_extension = file.filename.split('.')[-1].lower() if file.filename else 'jpg'
+    unique_filename = f"{client_id}_{uuid.uuid4()}.{file_extension}"
+    file_path = os.path.join(UPLOAD_DIR, unique_filename)
+
+    try:
+        # Use shutil for efficient file writing
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        os.chmod(file_path, 0o777)
             
-        raise HTTPException(status_code=503, detail="Queue unavailable. Event not logged.")
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] 💾 File received from {client_id}: {unique_filename}")
+
+    except Exception as e:
+        print(f"ERROR: Failed to save file {unique_filename}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to save file.")
+
+    # 2. Prepare the Queue Job
+    # Manually reconstruct the payload dictionary from the function parameters
+    job_payload = {
+        "camera_id": camera_id,
+        "timestamp": timestamp,
+        "device_type": device_type,
+        "location": location,
+        "capabilities": capabilities,
+        "trigger_method": trigger_method,
+        "file_path": file_path, # Add the locally saved path
+    }
+    
+    job_json = json.dumps(job_payload)
+
+    # 3. Push to Redis Queue
+    try:
+        r.rpush(REDIS_QUEUE_NAME, job_json)
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] ⬆️ Job queued successfully for {client_id}.")
+        
+        return JSONResponse(
+            status_code=202,
+            content={"message": "Detection received and queued.", "file": unique_filename}
+        )
+    except Exception as e:
+        # If queuing fails, we must clean up the saved file
+        os.remove(file_path)
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] ❌ FATAL: Failed to queue job. Deleted file {file_path}. Error: {e}")
+        raise HTTPException(status_code=503, detail="Failed to queue job, file deleted.")
+
+# --- NEW: Endpoints for Management and Review (DAL) ---
+@app.get("/events", response_model=list[EventLogSchema])
+def get_events(skip: int = 0, limit: int = 50, db: Session = Depends(get_db)):
+    """Retrieve a paginated list of logged events for the Review page."""
+    # Note the .desc() to show newest first, matching a typical log view
+    events = db.query(EventLog).order_by(EventLog.EventID.desc()).offset(skip).limit(limit).all()
+    return events
+
+@app.get("/events/{event_id}", response_model=EventLogSchema)
+def get_event_by_id(event_id: int, db: Session = Depends(get_db)):
+    """Retrieve details for a single event."""
+    event = db.query(EventLog).filter(EventLog.EventID == event_id).first()
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return event
+
+@app.get("/rules", response_model=list[ActionRuleSchema])
+def get_action_rules(db: Session = Depends(get_db)):
+    """Retrieve all current action rules for the Management page."""
+    rules = db.query(ActionRule).all()
+    return rules
