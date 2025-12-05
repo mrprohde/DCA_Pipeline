@@ -3,9 +3,9 @@
 from sqlalchemy import Column, Integer, String, Boolean, DateTime, func
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.types import JSON 
-from pydantic import BaseModel
+from pydantic import BaseModel, conint
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Dict, Any
 
 # --- SQLAlchemy Database Models (Used by API to Query DB) ---
 
@@ -89,7 +89,7 @@ class OutboxEntry(Base):
 
 # --- Pydantic Schemas (Used by API to Define Response Structure) ---
 
-class EventLogSchema(BaseModel):
+class EventLogRead(BaseModel):
     """Schema for displaying an Event Log entry to the client."""
     EventID: int
     Timestamp: datetime
@@ -104,7 +104,7 @@ class EventLogSchema(BaseModel):
     class Config:
         from_attributes = True
 
-class ActionRuleSchema(BaseModel):
+class ActionRuleRead(BaseModel):
     """Schema for viewing/editing an Action Rule."""
     RuleID: int
     Classification: str
@@ -115,3 +115,25 @@ class ActionRuleSchema(BaseModel):
     
     class Config:
         from_attributes = True
+
+# CRITICAL ADDITION for the /events endpoint
+class PaginationParams(BaseModel):
+    """Defines the query parameters for pagination."""
+    skip: conint(ge=0) = 0 # Skip must be >= 0, default is 0
+    limit: conint(ge=1, le=100) = 50 # Limit between 1 and 100, default is 50
+
+
+# --- Pydantic Schemas for ActionRule CRUD ---
+
+class ActionRuleCreate(BaseModel):
+    """Schema for creating a new Action Rule (POST payload)."""
+    Classification: str
+    ActionType: str
+    ActionTarget: Optional[str] = None
+    Parameters: Optional[str] = None # JSON string for complex logic
+    Enabled: bool = True
+
+class ActionRuleUpdate(ActionRuleCreate):
+    """Schema for updating an existing Action Rule (PUT/PATCH payload)."""
+    # Inherits all fields from ActionRuleCreate, allowing for partial updates
+    pass

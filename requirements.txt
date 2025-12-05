@@ -19,3 +19,4 @@ pydantic==2.5.3 # 🟢 NEW: Needed for defining structured data models in FastAP
 # --- Continuous File Monitoring (Phase 2.3) ---
 watchdog
 redis   # added client library
+rq

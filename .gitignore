@@ -1,0 +1,16 @@
+# Docker/Volume Data - Holds the PostgreSQL data
+postgres_data/
+# SQLite Outbox DB file
+dca_outbox.db
+
+# Temporary/Backup Files
+*.py_1
+*.yml_1
+
+# Event Capture Data (Large binary files created by the worker)
+event_captures/
+
+# Python Environment and Cache
+.venv/
+__pycache__/
+*.pyc

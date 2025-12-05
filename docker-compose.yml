@@ -14,18 +14,15 @@ services:
       - "5432:5432"
     volumes:
       - ./postgres_data:/var/lib/postgresql/data
-      
-    # 🟢 NEW: Healthcheck to ensure the DB is ready for connections
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U dca_user -d dca_db"]
       interval: 5s
       timeout: 5s
       retries: 5
       start_period: 10s
-    # ------------------------------------------------------------------
 
-  # --- 2. Redis Service (redis) ---
-  redis:
+  # --- 2. Redis Service (dca_redis) ---
+  dca_redis: # Renamed from 'redis' to be consistent with 'dca_redis' hostname
     image: redis:6-alpine
     container_name: dca_redis
     restart: always
@@ -34,48 +31,50 @@ services:
   api_gateway:
     build: .
     container_name: api_gateway
-    command: python -m uvicorn api:app --host 0.0.0.0 --port 8000
+    # FIX A: Use list command format and reference the correct entry file
+    command: ["uvicorn", "app_entry:app", "--host", "0.0.0.0", "--port", "8000"]
     restart: always
     ports:
       - "8000:8000"
     environment:
-      # Pass DB and Redis connection strings to the API gateway
       PRIMARY_DB_URL: postgresql://dca_user:dca_password@dca_db_server/dca_db
       REDIS_HOST: dca_redis
-    
-    # ✅ FIX: ADDED BIND MOUNT (was missing, causing files to be isolated)
+      # Ensure UPLOAD_DIR is known by the API
+      UPLOAD_DIR: /app/event_captures
     volumes:
-      - ./event_captures:/app/event_captures # <--- ADDED THIS LINE
-      
-    # Ensure API only starts after the DB is ready
+      # FIX B: Mount the correct entry file
+      - ./app_entry.py:/app/app_entry.py
+      - ./dca_models.py:/app/dca_models.py
+      - ./database_setup.py:/app/database_setup.py # Assuming this exists
+      - ./event_captures:/app/event_captures
+
     depends_on:
       dca_db_server:
         condition: service_healthy
 
   # --- 4. DCA Engine Service (dca_engine - Worker) ---
   dca_engine:
-    build: 
-      context: .
-      # ✅ PILLOW/NUMPY FIX: Use a different Dockerfile if necessary, 
-      # but for standard build context, ensure Pillow and numpy are in requirements.txt
+    build: .
     container_name: dca_engine
-    command: python worker.py
+    # FIX C: Use the correct RQ command and reference the correct worker file
+    command: ["rq", "worker", "dca_process_queue", "-u", "redis://dca_redis:6379", "--with-scheduler", "-c", "dca_engine_worker"]
     restart: always
     volumes:
+      # FIX D: Mount the correct worker and model files
+      - ./dca_engine_worker.py:/app/dca_engine_worker.py
+      - ./yolov8n.pt:/app/yolov8n.pt # Mount the model file directly
+      - ./dca_models.py:/app/dca_models.py
+      - ./database_setup.py:/app/database_setup.py
       - ./event_captures:/app/event_captures
-      - ./models:/app/models # Mount models for YOLO
-      - ./worker.py:/app/worker.py # Ensure latest worker is used
-      # NOTE: Your existing volumes here are correct for binding.
+      - ./dca_outbox.db:/app/outbox.db # Local resilience database mount
       
     environment:
-      # Pass DB and Redis connection strings to the Worker
       PRIMARY_DB_URL: postgresql://dca_user:dca_password@dca_db_server/dca_db
-      OUTBOX_DB_URL: sqlite:///./outbox.db # Worker uses local sqlite for outbox
+      OUTBOX_DB_URL: sqlite:///./outbox.db
       REDIS_HOST: dca_redis
       
-    # 🟢 MODIFIED: Wait for the DB to be healthy before starting the worker
     depends_on:
       dca_db_server:
-        condition: service_healthy 
-      redis:
+        condition: service_healthy
+      dca_redis:
         condition: service_started
