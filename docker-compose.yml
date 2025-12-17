@@ -1,20 +1,27 @@
 version: '3.9'
+# Docker Compose configuration for the Distributed Camera Analysis (DCA) system.
+# This stack defines four services: PostgreSQL, Redis, API Gateway, and the DCA Worker Engine.
 services:
 
   # --- 1. Database Service (dca_db_server) ---
   dca_db_server:
+    # Uses a stable Alpine-based PostgreSQL image for a small footprint
     image: postgres:15-alpine
     container_name: dca_db_server
-    restart: always
+    restart: always # Ensures the database container restarts if it fails
     environment:
+      # Database connection credentials for the worker and API services
       POSTGRES_USER: dca_user
       POSTGRES_PASSWORD: dca_password
       POSTGRES_DB: dca_db
     ports:
+      # Exposes the PostgreSQL port for local debugging/management (optional)
       - "5432:5432"
     volumes:
+      # CRITICAL: Persists database data to the local host directory for durability
       - ./postgres_data:/var/lib/postgresql/data
     healthcheck:
+      # Ensures the database is ready to accept connections before starting dependent services
       test: ["CMD-SHELL", "pg_isready -U dca_user -d dca_db"]
       interval: 5s
       timeout: 5s
@@ -22,33 +29,45 @@ services:
       start_period: 10s
 
   # --- 2. Redis Service (dca_redis) ---
-  dca_redis: # Renamed from 'redis' to be consistent with 'dca_redis' hostname
+  dca_redis:
+    # Used as the high-speed message broker for the RQ queue system
     image: redis:6-alpine
     container_name: dca_redis
     restart: always
+    # ports exposed; communication is internal over the Docker network.
+    ports:
+      - "6379:6379"  # Maps host port 6379 to container port 6379
 
   # --- 3. API Gateway Service (api_gateway) ---
   api_gateway:
+    # Builds the service using the Dockerfile in the current directory
     build: .
     container_name: api_gateway
-    # FIX A: Use list command format and reference the correct entry file
+    # Starts the FastAPI application using Uvicorn
     command: ["uvicorn", "app_entry:app", "--host", "0.0.0.0", "--port", "8000"]
     restart: always
     ports:
+      # Exposes the FastAPI application to the host machine
       - "8000:8000"
     environment:
+      # Internal connection string for the PostgreSQL database (using the service name)
       PRIMARY_DB_URL: postgresql://dca_user:dca_password@dca_db_server/dca_db
+      # Internal hostname for Redis service
       REDIS_HOST: dca_redis
-      # Ensure UPLOAD_DIR is known by the API
+      # Defines the temporary path for file uploads
       UPLOAD_DIR: /app/event_captures
     volumes:
-      # FIX B: Mount the correct entry file
+      # Mount application logic files
       - ./app_entry.py:/app/app_entry.py
       - ./dca_models.py:/app/dca_models.py
-      - ./database_setup.py:/app/database_setup.py # Assuming this exists
+      - ./database_setup.py:/app/database_setup.py # Assumed setup file for ORM initialization
+      # CRITICAL: Shared volume for temporary event captures (images/videos)
       - ./event_captures:/app/event_captures
+      - ./app_data:/app/data
+
 
     depends_on:
+      # Ensures the database is fully healthy before the API attempts to connect
       dca_db_server:
         condition: service_healthy
 
@@ -56,24 +75,40 @@ services:
   dca_engine:
     build: .
     container_name: dca_engine
-    # FIX C: Use the correct RQ command and reference the correct worker file
-    command: ["rq", "worker", "dca_process_queue", "-u", "redis://dca_redis:6379", "--with-scheduler", "-c", "dca_engine_worker"]
+    working_dir: /app
+    # Starts the RQ worker, listening on the dca_process_queue, connected to Redis.
+    # The '-c dca_engine_worker' flag loads our custom processing logic.
+    command: ["python", "worker_runner.py"]
+    # command: ["rq", "worker", "dca_process_queue", "-u", "redis://dca_redis:6379", "--worker-class", "worker_runner.DCAWorker"]
+    # command: ["rq", "worker", "-c", "dca_settings", "dca_process_queue"]
+    # command: ["rq", "worker", "--worker-class", "worker_runner.DCAWorker", "dca_process_queue"]
+    # command: rq worker -c dca_settings -w worker_runner.DCAWorker dca_process_queue
+    # command: ["rq", "worker", "dca_process_queue", "-u", "redis://dca_redis:6379", "--worker-class", "dca_engine_worker.DCAWorker"]
+    # command: ["rq", "worker", "dca_process_queue", "-u", "redis://dca_redis:6379", "--with-scheduler", "-c", "dca_engine_worker"]
+    # command: ["rq", "worker", "dca_process_queue", "-u", "redis://dca_redis:6379", "--with-scheduler", "--worker-class", "dca_engine_worker.DCAWorker"]
     restart: always
     volumes:
-      # FIX D: Mount the correct worker and model files
-      - ./dca_engine_worker.py:/app/dca_engine_worker.py
-      - ./yolov8n.pt:/app/yolov8n.pt # Mount the model file directly
+      # Mount application logic files for the worker
+      - ./worker_runner.py:/app/worker_runner.py
       - ./dca_models.py:/app/dca_models.py
       - ./database_setup.py:/app/database_setup.py
+      - ./dca_settings.py:/app/dca_settings.py
+      # CRITICAL: Mount the YOLO model file
+      - ./yolov8n.pt:/app/yolov8n.pt
+      # CRITICAL: Shared volume to read files saved by the API Gateway
       - ./event_captures:/app/event_captures
-      - ./dca_outbox.db:/app/outbox.db # Local resilience database mount
-      
+      # CRITICAL: Persistent volume for the SQLite outbox database
+      - ./app_data:/app/data
+
     environment:
-      PRIMARY_DB_URL: postgresql://dca_user:dca_password@dca_db_server/dca_db
-      OUTBOX_DB_URL: sqlite:///./outbox.db
-      REDIS_HOST: dca_redis
-      
+      # Database connection strings for both primary and outbox databases
+      - PRIMARY_DB_URL=postgresql://dca_user:dca_password@dca_db_server/dca_db
+      - OUTBOX_DB_URL=sqlite:////app/data/outbox.db
+      - REDIS_HOST=dca_redis # Internal hostname for Redis
+      - PYTHONPATH=/app
+
     depends_on:
+      # Requires both the database and Redis to be up before starting the worker
       dca_db_server:
         condition: service_healthy
       dca_redis:

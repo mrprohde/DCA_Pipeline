@@ -1,22 +1,29 @@
-# --- Core DCA Engine Libraries ---
-picamera2
-numpy
-Pillow
-opencv-python
-ultralytics
-python-multipart
+# --- Application-Wide Core Dependencies ---
+# These libraries are generally needed by both the API and the Worker
+# or are foundational tools used throughout the project.
+pydantic==2.5.3         # 🟢 Data validation and serialization (Used heavily by FastAPI and worker data models)
+pydantic-settings
+python-multipart        # Handles multipart/form-data requests (needed for file uploads in FastAPI)
+Pillow                  # Core image processing library (Used by the worker for image manipulation)
+numpy                   # Fundamental library for numerical operations (Used by YOLO/CV)
+requests                # ❗ ADDED: Required for outbound HTTP calls (e.g., WEBHOOK actions)
+sqlalchemy-utils
 
-# --- Database Integration (Phase 2.1) ---
-SQLAlchemy
-psycopg2-binary  # PostgreSQL adapter
+# --- Database Integration (API and Worker Persistence) ---
+SQLAlchemy              # The Object-Relational Mapper (ORM) used by both services
+psycopg2-binary         # PostgreSQL adapter (required by SQLAlchemy to talk to dca_db_server)
 
-# --- API Gateway (Phase 2.2) ---
-fastapi
-uvicorn[standard] # Uvicorn is the ASGI server that runs FastAPI
-python-multipart # Needed for handling file uploads (images)
-pydantic==2.5.3 # 🟢 NEW: Needed for defining structured data models in FastAPI
+# --- API Gateway Service Specific Dependencies (api_gateway) ---
+fastapi                 # High-performance web framework for the API endpoints
+uvicorn[standard]       # ASGI server to run the FastAPI application
 
-# --- Continuous File Monitoring (Phase 2.3) ---
-watchdog
-redis   # added client library
-rq
+# --- DCA Engine Service Specific Dependencies (dca_engine - Worker) ---
+# Computer Vision and Hardware Dependencies
+picamera2               # Library for interacting with Raspberry Pi cameras (client-side simulation/target)
+opencv-python           # OpenCV library (often a dependency for advanced CV tasks)
+ultralytics             # YOLO model framework (the core AI processing engine)
+
+# Asynchronous Queue System
+redis                   # Python client for communicating with the Redis server
+rq                      # Redis Queue library (manages the asynchronous job queue)
+watchdog                # For continuous file monitoring (if we add a local file ingestion method later)
